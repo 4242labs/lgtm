@@ -145,6 +145,32 @@ describe("sast.ts — diff-scoped gate on a binary/deletion-only PR", () => {
     expect(r.status).toBe("ok");
   });
 
+  // hiresling-meta PR #1963: in diff mode semgrep's own checkout ran the Git LFS
+  // smudge filter, could not download (no credentials in the container), and
+  // scanned nothing. The container must skip the smudge; the full-tree sweep
+  // runs no git checkout and needs no flag.
+  it("tells git-lfs inside the container to skip downloads in diff mode only", async () => {
+    writeFileSync(join(repo, "app.ts"), "export const x = 3;\n");
+    git("add -A");
+    git('commit -q -m "touch source"');
+    dockerRunMock.mockResolvedValue(
+      ok(JSON.stringify({ results: [], errors: [], paths: { scanned: ["/src/app.ts"] } })),
+    );
+
+    process.env.LGTM_SAST_BASELINE_REF = baseline;
+    await derive(sastRunner, ctx(repo));
+    const diffExtra = (dockerRunMock.mock.calls[0]?.[0] as { extra?: string[] } | undefined)?.extra ?? [];
+    const i = diffExtra.indexOf("GIT_LFS_SKIP_SMUDGE=1");
+    expect(i).toBeGreaterThan(0);
+    expect(diffExtra[i - 1]).toBe("-e");
+
+    dockerRunMock.mockClear();
+    delete process.env.LGTM_SAST_BASELINE_REF;
+    await derive(sastRunner, ctx(repo));
+    const fullExtra = (dockerRunMock.mock.calls[0]?.[0] as { extra?: string[] } | undefined)?.extra ?? [];
+    expect(fullExtra).not.toContain("GIT_LFS_SKIP_SMUDGE=1");
+  });
+
   it("still runs (and can still REFUSE) a full-tree sweep with no baseline ref set", async () => {
     delete process.env.LGTM_SAST_BASELINE_REF;
     dockerRunMock.mockResolvedValue(ok(JSON.stringify({ results: [], errors: [], paths: { scanned: [] } })));

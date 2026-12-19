@@ -200,6 +200,30 @@ export const sastRunner: Runner = {
       ],
       // Full scan is read-only; diff mode needs git to reach the baseline commit,
       // so mount RW and pre-declare /src a safe.directory (foreign-uid mount).
+      //
+      // GIT_LFS_SKIP_SMUDGE=1: per git-lfs-config(5), "Git LFS will skip the smudge
+      // process in both git lfs smudge and git lfs filter-process", leaving LFS
+      // files as pointer text. When the head has findings, diff-aware semgrep
+      // (1.189, semgrep/git.py) re-scans the baseline by `git reset --hard <base>`
+      // and restores with `git reset --hard <head>`. Its `git worktree` strategy
+      // already sets this variable; that reset path does not. In a repo using
+      // Git LFS, both resets run the smudge filter (the semgrep image ships
+      // git-lfs and enables it in /etc/gitconfig): the reset to the baseline on
+      // every LFS file the diff deletes or modifies, the restore on every LFS
+      // file it adds or modifies. Each must be downloaded, because the runner's
+      // checkout holds only pointers (actions/checkout leaves LFS off), and the
+      // container has none of the runner's git credentials, so git exits 128.
+      // Semgrep then reports `paths.scanned: []`. If the restore failed, the
+      // mounted checkout is left at the baseline and the gate refuses "scanned 0
+      // files" with the cause hidden. If only the reset to the baseline failed,
+      // HEAD is back in place, the empty scan reads as "every changed file is
+      // excluded by the rulesets" (nothingRepoControlledSuppressedTheScan) and
+      // sast is skipped, so the head's findings go unreported. Skipping the
+      // smudge keeps the pointers the runner already has, so the scan sees the
+      // same tree. LFS holds binaries (media, archives) the rulesets do not
+      // parse; source put in LFS would be scanned as its pointer, as in the
+      // runner's own checkout. Found on hiresling-meta PR #1963
+      // (2026-12-19).
       ...(ref
         ? {
             mountsRW: { "/src": repo },
@@ -210,6 +234,8 @@ export const sastRunner: Runner = {
               "GIT_CONFIG_KEY_0=safe.directory",
               "-e",
               "GIT_CONFIG_VALUE_0=/src",
+              "-e",
+              "GIT_LFS_SKIP_SMUDGE=1",
             ],
           }
         : { mounts: { "/src": repo } }),

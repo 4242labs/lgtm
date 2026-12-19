@@ -214,4 +214,107 @@ describe("sast — semgrep's own file list is the coverage", () => {
     expect(r.status).toBe("ok");
     expect(Number(r.coverage?.data.filesScanned)).toBeGreaterThan(0);
   });
+
+  // hiresling-meta PR #1963 (2026-12-19): a PR adding Git LFS media failed the gate
+  // with "semgrep scanned 0 files". When the head has findings, diff-aware semgrep
+  // (1.189) re-scans the baseline with `git reset --hard <base>` and restores with
+  // `git reset --hard <head>` (its `git worktree` strategy already sets
+  // GIT_LFS_SKIP_SMUDGE=1; the reset strategy does not). For a diff that adds an
+  // LFS file, the restore runs the LFS smudge filter, which cannot reach the LFS
+  // server from the container, so git exits 128, semgrep reports nothing scanned,
+  // and the checkout is left at the baseline. Reproduced with what the gate's runner holds: a clean checkout whose
+  // LFS files are pointers (actions/checkout leaves LFS off) and whose objects live
+  // only on a server the container cannot reach.
+  it("scans a diff that adds Git LFS files without downloading them, and leaves HEAD in place", async () => {
+    execFileSync("git", ["lfs", "version"], { stdio: "ignore" }); // throws if git-lfs is missing: no silent skip
+    const dir = repoWith({ "README.md": "base\n" }, "lfs-diff");
+    const baseline = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir }).toString().trim();
+    git(dir, "lfs", "install", "--local");
+    git(dir, "lfs", "track", "*.bin");
+    writeFileSync(join(dir, "asset.bin"), Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 31) % 256)));
+    // A finding in the head is what makes semgrep re-scan the baseline.
+    writeFileSync(
+      join(dir, "app.js"),
+      'const cp = require("child_process");\nmodule.exports = (req) => cp.exec("ls " + req.query.dir);\n',
+    );
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "add an LFS asset and source");
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir }).toString().trim();
+    // Pointer in the working tree, object only on an unreachable server. Order
+    // matters: the clean filter re-stores the object if it sees the real content.
+    rmSync(join(dir, "asset.bin"));
+    execFileSync("git", ["checkout", "--", "asset.bin"], {
+      cwd: dir,
+      stdio: "ignore",
+      env: { ...process.env, GIT_LFS_SKIP_SMUDGE: "1" },
+    });
+    rmSync(join(dir, ".git", "lfs", "objects"), { recursive: true, force: true });
+    git(dir, "config", "lfs.url", "http://127.0.0.1:9/unreachable.git/info/lfs");
+
+    const prev = process.env.LGTM_SAST_BASELINE_REF;
+    process.env.LGTM_SAST_BASELINE_REF = baseline;
+    try {
+      const r = await derive(sastRunner, ctx(dir));
+      expect(Number(r.coverage?.data.filesScanned)).toBeGreaterThan(0);
+      expect(r.findings.map((f) => f.id).join(" ")).toMatch(/detect-child-process/);
+      expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir }).toString().trim()).toBe(head);
+    } finally {
+      if (prev === undefined) delete process.env.LGTM_SAST_BASELINE_REF;
+      else process.env.LGTM_SAST_BASELINE_REF = prev;
+      // The scan container runs as root and git-lfs creates directories under
+      // .git/lfs, which the test user then cannot delete in afterAll. Hand the
+      // tree back with the image the scan already pulled.
+      const owner = `${process.getuid!()}:${process.getgid!()}`;
+      execFileSync(
+        "docker",
+        ["run", "--rm", "-v", `${dir}:/d`, "--entrypoint", "chown", "semgrep/semgrep:latest", "-R", owner, "/d"],
+        { stdio: "ignore" },
+      );
+    }
+  });
+
+  // The other direction: the reset to the baseline smudges every LFS file the diff
+  // deletes or modifies (their baseline versions). Here that reset fails, the restore
+  // succeeds (the head has no LFS file), semgrep reports nothing scanned, and without
+  // the fix the runner skips sast as "excluded by the rulesets", hiding the finding.
+  it("scans a diff that deletes a Git LFS file without downloading its baseline version", async () => {
+    execFileSync("git", ["lfs", "version"], { stdio: "ignore" }); // throws if git-lfs is missing: no silent skip
+    const dir = repoWith({ "README.md": "base\n" }, "lfs-delete");
+    git(dir, "lfs", "install", "--local");
+    git(dir, "lfs", "track", "*.bin");
+    writeFileSync(join(dir, "old.bin"), Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 17) % 256)));
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "baseline with an LFS asset");
+    const baseline = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir }).toString().trim();
+    rmSync(join(dir, "old.bin"));
+    // A finding in the head is what makes semgrep re-scan the baseline.
+    writeFileSync(
+      join(dir, "app.js"),
+      'const cp = require("child_process");\nmodule.exports = (req) => cp.exec("ls " + req.query.dir);\n',
+    );
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "delete the LFS asset, add source");
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir }).toString().trim();
+    // The baseline's object lives only on a server the container cannot reach.
+    rmSync(join(dir, ".git", "lfs", "objects"), { recursive: true, force: true });
+    git(dir, "config", "lfs.url", "http://127.0.0.1:9/unreachable.git/info/lfs");
+
+    const prev = process.env.LGTM_SAST_BASELINE_REF;
+    process.env.LGTM_SAST_BASELINE_REF = baseline;
+    try {
+      const r = await derive(sastRunner, ctx(dir));
+      expect(Number(r.coverage?.data.filesScanned)).toBeGreaterThan(0);
+      expect(r.findings.map((f) => f.id).join(" ")).toMatch(/detect-child-process/);
+      expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir }).toString().trim()).toBe(head);
+    } finally {
+      if (prev === undefined) delete process.env.LGTM_SAST_BASELINE_REF;
+      else process.env.LGTM_SAST_BASELINE_REF = prev;
+      const owner = `${process.getuid!()}:${process.getgid!()}`;
+      execFileSync(
+        "docker",
+        ["run", "--rm", "-v", `${dir}:/d`, "--entrypoint", "chown", "semgrep/semgrep:latest", "-R", owner, "/d"],
+        { stdio: "ignore" },
+      );
+    }
+  });
 });

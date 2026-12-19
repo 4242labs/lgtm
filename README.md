@@ -132,6 +132,17 @@ fails a PR on what the PR introduces, while the whole repo is still covered:
   hard-fails on a **full-tree** 0-file scan (unset baseline, i.e. the sweep below):
   that is the real, permanent gap this guard exists to catch — a repo whose
   language nothing in the rulesets understands.
+  Repos that store files with **Git LFS** are supported. When the PR head has
+  findings, diff-aware semgrep re-scans the baseline with `git reset --hard` and
+  restores the head the same way. With LFS, the reset to the baseline must download
+  every LFS file the diff deletes or modifies, and the restore every LFS file it
+  adds or modifies; the container has no credentials, so semgrep scanned nothing.
+  The gate then failed with "scanned 0 files" (restore failed) or skipped `sast` and
+  missed the head's findings (only the baseline reset failed). The runner sets
+  `GIT_LFS_SKIP_SMUDGE=1` in the container, so LFS files stay as their pointer
+  text, the same as the gate's own checkout
+  (`actions/checkout` leaves LFS off). LFS content is not statically analysed;
+  keep source code out of LFS.
 - **Scheduled sweep (`sweep.yml`, non-blocking)** runs both full-scope on a cron:
   `secrets` walks the **full history** (catches a secret committed-then-deleted in
   old history), `sast` scans the **whole tree** (the pre-existing backlog). Wire
